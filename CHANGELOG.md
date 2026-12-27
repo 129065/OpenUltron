@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+**Faster voice.** Hands-free with the local ears writes your sentence down while you
+pause, and answers as soon as it reads as finished instead of always waiting the full
+pause. The first words are spoken sooner.
+
+**Fixed:** short questions ("what time is it?") were ignored with the local ears.
+
 **Fixed:** quitting the desktop app left its server running, so the next launch attached
 to the old one.
 
