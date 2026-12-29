@@ -16,9 +16,12 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as w
 import functools
+import hashlib
+import logging
 import math
 import re
 import sys
+import threading
 import time
 from typing import Any, NamedTuple
 
@@ -26,13 +29,16 @@ import psutil
 
 from ultron.server import screen_text
 
+logger = logging.getLogger(__name__)
+
 TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "desktop_elements",
             "description": "List the buttons, links, menus, fields and section headings visible in a desktop app window "
-            "(any app, incl. the browser's own prompts), numbered in page order. Use before desktop_click. The numbers are only ids: "
+            "(any app, incl. the browser's own prompts), numbered in page order. When the app draws its own interface, "
+            "also read visible words from the screen. Use before desktop_click. The numbers are only ids: "
             "'the first result/video' is the first one under the matching heading, not #1.",
             "parameters": {
                 "type": "object",
@@ -805,6 +811,41 @@ def _texts(win: Any, limit: int = 15) -> list[str]:
     return out
 
 
+_OCR_TEXT_CACHE: dict[int, tuple[tuple[tuple[int, int], bytes], list[str]]] = {}
+_OCR_TEXT_CACHE_LOCK = threading.Lock()
+_TITLE_BAR_CONTROL_NAMES = {"system", "minimize", "maximize", "close"}
+
+
+def _custom_drawn_text(win: Any) -> list[str]:
+    """Read labels from custom-drawn windows only during Pilot; reuse OCR for images
+    that have not changed."""
+    if not GLIDE:
+        return []
+    shot = _picture(win)
+    if shot is None:
+        return []
+    image, _ = shot
+    signature = (
+        image.size,
+        hashlib.blake2b(image.tobytes(), digest_size=16).digest(),
+    )
+    hwnd = win.NativeWindowHandle
+    with _OCR_TEXT_CACHE_LOCK:
+        cached = _OCR_TEXT_CACHE.get(hwnd)
+        if cached and cached[0] == signature:
+            return cached[1]
+        lines = screen_text.ocr(image)
+        visible: list[str] = []
+        if lines and not screen_text.asks_for_secret(lines):
+            visible = [
+                " ".join(str(word[0]) for word in line if word and word[0])[:120]
+                for line in lines
+            ]
+            visible = [line for line in visible if line][:15]
+        _OCR_TEXT_CACHE[hwnd] = (signature, visible)
+        return visible
+
+
 def _elements(win: Any, limit: int = 120) -> list[_El]:
     return _snapshot(win, fresh=True)[:limit]
 
@@ -847,10 +888,7 @@ _POINT = (
 
 
 def _locate(win: Any, target: str) -> tuple[int, int] | None:
-    """Screen point of a described target, by sight. Free vision models can't place
-    pixels (1-3 of 12 hits) but can read a number: so every clickable control Windows
-    knows, named or not, gets a numbered tag on the screenshot ("set of marks") and the
-    model names the tag. Only this window's picture is sent, never logged."""
+    """Locate a control by asking the vision model to read its numbered tag."""
     import base64
     import io
 
@@ -859,9 +897,12 @@ def _locate(win: Any, target: str) -> tuple[int, int] | None:
     from ultron.server import vision_mode
 
     marks = [
-        e for e in _snapshot(win, fresh=True, unnamed=True) if e.type != "Heading"
+        e
+        for e in _snapshot(win, fresh=True, unnamed=True)
+        if e.type != "Heading"
+        and e.name.strip().casefold() not in _TITLE_BAR_CONTROL_NAMES
     ][:150]
-    if not marks:  # nothing to put a number on, so the picture stays on this PC
+    if not marks:
         return None
     shot = _picture(win)
     if shot is None:
@@ -1162,8 +1203,17 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             shown = _SHOWN[win.NativeWindowHandle] = _elements(win)
             items = [f"#{i} {e.type} {e.name[:60]}" for i, e in enumerate(shown, 1)]
             page = {"window": win.Name, "elements": items}
-            if texts := _texts(win):
+            texts = _texts(win)
+            if texts:
                 page["text"] = texts
+            elif GLIDE and not any(
+                e.name.strip().casefold() not in _TITLE_BAR_CONTROL_NAMES for e in shown
+            ):
+                # Games and other custom-drawn apps often expose no text through
+                # UI Automation. Ignore title-bar controls when checking for app
+                # controls, but keep them in the numbered list above.
+                if visible := _custom_drawn_text(win):
+                    page["text"] = visible
             return {"page": page}  # untrusted, like a web page
 
         if name == "desktop_click":
