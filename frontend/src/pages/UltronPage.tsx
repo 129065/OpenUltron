@@ -29,6 +29,7 @@ import { Tip } from '../components/Tip';
 import { answer, cloudNames, errorText, forgetPcKeys, gemmaState, openKeyPage, pcKeys, routes as phoneRoutes, warmGemma, why } from '../lib/brain';
 import { hydrateVault } from '../lib/vault';
 import { parseCommand, runCommand } from '../lib/commands';
+import { dropReply, noticeCommand, replyWaits } from '../lib/notices';
 import { routineCommand } from '../lib/routines';
 import { fly, pilotState, whenPilotReady } from '../lib/pilot';
 import { lessons, parseTask, runTask } from '../lib/teach';
@@ -1089,9 +1090,11 @@ export function UltronPage() {
         abortRef.current = null;
         return go('idle');
       }
+      // Your notifications; also the yes or no to a reply, so before anything else.
+      const noticed = onNativePhone() && !visionRef.current ? await noticeCommand(text, isSynced()) : null;
       // A task you taught comes first: its name may read like a command ("open YouTube and…").
-      const known = onNativePhone() ? await lessons() : [];
-      const task = onNativePhone() ? parseTask(text, known.map((l) => l.name)) : null;
+      const known = onNativePhone() && !noticed ? await lessons() : [];
+      const task = onNativePhone() && !noticed ? parseTask(text, known.map((l) => l.name)) : null;
       if (task && (task.do === 'learn' || task.do === 'replay')) {
         const state = await pilotState();
         if (state !== 'ready') {
@@ -1100,11 +1103,12 @@ export function UltronPage() {
           return go('idle');
         }
       }
-      const newLook = onNativePhone() && !task ? lookCommand(text) : null;
+      const newLook = onNativePhone() && !task && !noticed ? lookCommand(text) : null;
       if (newLook) setLook(newLook);
-      const routine = onNativePhone() && !task && !newLook ? await routineCommand(text, () => runId === runIdRef.current) : null;
-      const command = onNativePhone() && !task && !newLook && !routine ? parseCommand(text, isSynced()) : null;
+      const routine = onNativePhone() && !task && !newLook && !noticed ? await routineCommand(text, () => runId === runIdRef.current) : null;
+      const command = onNativePhone() && !task && !newLook && !noticed && !routine ? parseCommand(text, isSynced()) : null;
       const did =
+        noticed ||
         (task && (await runTask(task, known, abort.signal))) ||
         (newLook && LOOK_SAID[newLook]) ||
         routine ||
@@ -1487,7 +1491,10 @@ export function UltronPage() {
         interrupt();
       }
       // "stop" / "wait" just silences Ultron (already done above); no reply.
-      if (STOP_WORDS.test(said)) return resume();
+      if (STOP_WORDS.test(said)) {
+        dropReply();
+        return resume();
+      }
       const ignore = (why: string) => {
         if (said) setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (${why}).` }]);
         resume();
@@ -1636,6 +1643,7 @@ export function UltronPage() {
   const showChat = (change: () => Chats) => {
     const busy = phaseRef.current === 'thinking' || phaseRef.current === 'speaking';
     interrupt();
+    dropReply(); // a yes belongs to the chat that asked
     if (keepChats(change)) {
       const show = (lines: ChatLine[]) => {
         setLog(asLog(lines));
@@ -1969,6 +1977,7 @@ export function UltronPage() {
           look={look}
           vision={vision}
           pilot={flying}
+          confirm={replyWaits() && phase !== 'thinking'}
           onPilot={tapPilot}
           draft={draft}
           sheet={sheet}
