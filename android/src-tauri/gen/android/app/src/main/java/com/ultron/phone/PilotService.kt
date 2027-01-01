@@ -222,8 +222,7 @@ class PilotService : AccessibilityService() {
         sessionLog(s, "start $label ($pkg) for ${minutes.coerceIn(1, 480)} minutes")
         sessionBar(s)
         main.postDelayed(heartbeat, 60_000)
-        val opened = try { open(label, "") } catch (e: Stopped) { e.message!! }
-        settle()
+        val opened = try { open(label, "").also { settle() } } catch (e: Stopped) { e.message!! }
         val screen = try { nowScreen() } catch (e: Stopped) { PilotResult("", pkg, "contents not read", "blocked") }
         sessionLog(s, "open -> $opened")
         return PilotResult("Dash session started for $label ($pkg), ${minutes.coerceIn(1, 480)} minutes. Send one step at a time; risky taps still ask Martin. $opened", screen.pkg.ifEmpty { pkg }, screen.screen, if (screen.status == "blocked") "blocked" else "done")
@@ -233,7 +232,7 @@ class PilotService : AccessibilityService() {
         val s = session ?: return PilotResult("No Dash session is running.", lastPkg, lastScreen, "error")
         return when (action) {
             "pause" -> { s.paused = true; sessionLog(s, "paused"); sessionBar(s); PilotResult("Dash session for ${s.app} paused.", s.pkg, lastScreen, "needs_user") }
-            "resume" -> { s.paused = false; sessionLog(s, "resumed"); sessionBar(s); val sc = nowScreen(); PilotResult("Dash session for ${s.app} resumed.", sc.pkg, sc.screen, "done") }
+            "resume" -> { s.paused = false; sessionLog(s, "resumed"); sessionBar(s); val sc = try { nowScreen() } catch (_: Stopped) { PilotResult("", s.pkg, "contents not read", "blocked") }; PilotResult("Dash session for ${s.app} resumed.", sc.pkg, sc.screen, "done") }
             "stop" -> { val log = s.log.takeLast(8).joinToString("; "); endSession("done", "Dash session for ${s.app} stopped.", report = false); PilotResult("Dash session stopped. actions=${s.actions} log=$log", s.pkg, lastScreen, "done") }
             else -> { // status / heartbeat
                 val problem = sessionProblem(s)

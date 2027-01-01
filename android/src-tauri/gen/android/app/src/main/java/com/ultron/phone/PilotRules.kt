@@ -235,7 +235,7 @@ press enter"""
     fun withoutReasoning(body: String): String? {
         if (!body.contains("\"reasoning_effort\"")) return null
         val out = body.replace(Regex(",?\\s*\"reasoning_effort\"\\s*:\\s*\"[^\"]*\""), "")
-            .replace(Regex("\{\\s*,"), "{").replace(Regex(",\\s*}"), "}")
+            .replace(Regex("\\{\\s*,"), "{").replace(Regex(",\\s*}"), "}")
         return out.takeIf { it != body && !it.contains("\"reasoning_effort\"") }
     }
 
