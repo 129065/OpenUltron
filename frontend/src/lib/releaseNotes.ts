@@ -6,6 +6,14 @@ export type Notes = { version: string; items: [title: string, text: string][] };
 
 export const NOTES: Notes[] = [
   {
+    version: '1.0.14',
+    items: [
+      ['Dash bridge', 'Commands Dash sends Ultron now report back: received, working, done or what stopped them, with the final screen.'],
+      ['Dash sessions', 'Dash can watch and drive one app you allow, step by step, for a bounded time. Risky taps still ask you first.'],
+      ['Clearer AI errors', 'When an AI refuses a request, Ultron says why and tries again without the part it refused.'],
+    ],
+  },
+  {
     version: '1.0.12',
     items: [
       ['Saved chats', 'Open the chat at the top right to start a new one, switch, rename or delete. Each chat remembers only itself.'],

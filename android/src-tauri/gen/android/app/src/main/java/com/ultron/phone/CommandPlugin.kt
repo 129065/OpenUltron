@@ -41,6 +41,13 @@ class CommandArgs {
 }
 
 @InvokeArg
+class ReportArgs {
+    var id: String = ""
+    var status: String = ""
+    var detail: String = ""
+}
+
+@InvokeArg
 class LookupArgs {
     var kind: String = ""
     var query: String = ""
@@ -60,8 +67,19 @@ class CommandPlugin(private val activity: Activity) : Plugin(activity) {
     fun deeplink(invoke: Invoke) {
         val c = DeepLink.take()
         invoke.resolve(JSObject().apply {
-            if (c != null) { put("text", c.text); put("pilot", c.pilot) }
+            if (c != null) {
+                put("text", c.text); put("pilot", c.pilot); put("id", c.id); put("mode", c.mode)
+                put("action", c.action); put("app", c.app); put("minutes", c.minutes)
+            }
         })
+    }
+
+    /** Result for a Dash deep-link command, as a notification Dash can read (DashReport.kt). */
+    @Command
+    fun report(invoke: Invoke) {
+        val a = invoke.parseArgs(ReportArgs::class.java)
+        val (posted, permission) = DashReport.post(activity, a.id, a.status, a.detail, activity)
+        invoke.resolve(JSObject().apply { put("posted", posted); put("permission", permission) })
     }
 
     @Command

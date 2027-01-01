@@ -106,27 +106,41 @@ class BrainPlugin(private val activity: Activity) : Plugin(activity) {
         if (uri.scheme != "https" || uri.authority !in CLOUDS || uri.path?.endsWith("/chat/completions") != true)
             return invoke.reject("Not an AI service Ultron knows")
         work.execute {
-            var c: HttpURLConnection? = null
-            try {
-                c = URL(args.url).openConnection() as HttpURLConnection
-                val conn = c
-                stopNow = { work.execute { conn.disconnect() } }
-                conn.instanceFollowRedirects = false // the key goes nowhere else
-                conn.connectTimeout = 10_000
-                conn.readTimeout = 30_000
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("Authorization", "Bearer ${args.key}")
-                conn.outputStream.use { it.write(args.body.toByteArray()) }
-                if (conn.responseCode != 200) return@execute invoke.reject("${conn.responseCode}")
-                conn.inputStream.bufferedReader().forEachLine { if (it.isNotEmpty()) text(args.onData, it) }
-                end(args.onData)
-                invoke.resolve()
-            } catch (e: Exception) {
-                invoke.reject(e.javaClass.simpleName) // never the message: it may hold the address
-            } finally {
-                c?.disconnect()
+            var body = args.body
+            var retried = false
+            while (true) {
+                var c: HttpURLConnection? = null
+                try {
+                    c = URL(args.url).openConnection() as HttpURLConnection
+                    val conn = c
+                    stopNow = { work.execute { conn.disconnect() } }
+                    conn.instanceFollowRedirects = false // the key goes nowhere else
+                    conn.connectTimeout = 10_000
+                    conn.readTimeout = 30_000
+                    conn.requestMethod = "POST"
+                    conn.doOutput = true
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.setRequestProperty("Authorization", "Bearer ${args.key}")
+                    conn.outputStream.use { it.write(body.toByteArray()) }
+                    if (conn.responseCode != 200) {
+                        val code = conn.responseCode
+                        val said = try { conn.errorStream?.bufferedReader()?.readText()?.take(4000).orEmpty() } catch (_: Exception) { "" }
+                        // Some models refuse reasoning_effort with a bare 400: drop it and ask once more.
+                        val simpler = if (!retried) PilotRules.withoutReasoning(body)?.takeIf { PilotRules.retryWithoutReasoning(code, body) } else null
+                        if (simpler != null) { body = simpler; retried = true; continue }
+                        val model = Regex("\"model\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.get(1).orEmpty()
+                        return@execute invoke.reject("$code: ${PilotRules.providerDetail(code, said, model)}")
+                    }
+                    conn.inputStream.bufferedReader().forEachLine { if (it.isNotEmpty()) text(args.onData, it) }
+                    end(args.onData)
+                    invoke.resolve()
+                    return@execute
+                } catch (e: Exception) {
+                    invoke.reject(e.javaClass.simpleName) // never the message: it may hold the address
+                    return@execute
+                } finally {
+                    c?.disconnect()
+                }
             }
         }
     }

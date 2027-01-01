@@ -67,6 +67,7 @@ class PilotService : AccessibilityService() {
     @Volatile private var stopped = ""
     private val calls: MutableSet<HttpURLConnection> = ConcurrentHashMap.newKeySet() // the AIs being asked now
     @Volatile private var refused = 0
+    @Volatile private var refusedDetail = ""
     @Volatile private var running = false
     private var volumeAt = 0L
     private var bar: LinearLayout? = null
@@ -83,7 +84,7 @@ class PilotService : AccessibilityService() {
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
         if (BuildConfig.DEBUG) android.util.Log.d("UltronPilot", "KEY ${event.keyCode} ${event.action} running=$running")
-        if (running && event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && event.repeatCount == 0) {
+        if ((running || session != null) && event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && event.repeatCount == 0) {
             if (event.eventTime - volumeAt < 700) halt("You pressed Volume Down twice, so I stopped.")
             volumeAt = event.eventTime
         }
@@ -91,6 +92,7 @@ class PilotService : AccessibilityService() {
     }
 
     fun halt(why: String) {
+        if (session != null) endSession("blocked", why)
         if (!running) return
         stopped = why
         answers.offer(false)
@@ -100,16 +102,18 @@ class PilotService : AccessibilityService() {
 
     private fun hangUp() = calls.toList().forEach { c -> Thread { c.disconnect() }.start() }
 
-    /** Does the request, off the main thread. Returns what to tell the user. */
-    fun fly(request: String, routes: List<PilotRoute>): String {
-        if (!claim()) return "I'm already driving. Press STOP first."
+    /** Does the request, off the main thread. What to tell the user, and where it ended up. */
+    fun fly(request: String, routes: List<PilotRoute>): PilotResult {
+        if (session != null) return PilotResult("A Dash session is running for ${session!!.app}. Stop it first.", session!!.pkg, lastScreen, "needs_user")
+        if (!claim()) return PilotResult("I'm already driving. Press STOP first.", lastPkg, lastScreen, "needs_user")
+        lastPkg = ""; lastScreen = ""
         val said = try { drive(request, routes.toMutableList()) } catch (e: Stopped) { e.message!! } catch (_: Exception) { "Pilot hit a problem, so I stopped." }
-        return finish(said)
+        return PilotResult(finish(said), lastPkg, lastScreen)
     }
 
     /** One job at a time. */
     private fun claim(): Boolean = synchronized(this) {
-        if (running) return false
+        if (running || session != null) return false
         running = true
         stopped = ""
         true
@@ -121,6 +125,179 @@ class PilotService : AccessibilityService() {
         main.postDelayed({ if (!running) hide() }, 8000)
         return said
     }
+    // ------------------------------------------------- Dash eyes-and-hands session
+    /** What Pilot tells Dash: the words, where it ended up, and a redacted screen summary. */
+    data class PilotResult(val said: String, val pkg: String = "", val screen: String = "", val status: String = "")
+
+    private class DashSession(
+        val id: String, val app: String, val pkg: String, val expiresAt: Long,
+    ) {
+        var paused = false
+        var actions = 0
+        var failures = 0
+        var lastStepAt = 0L
+        val log = ArrayDeque<String>()
+    }
+
+    @Volatile private var session: DashSession? = null
+    @Volatile private var lastPkg = ""
+    @Volatile private var lastScreen = ""
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            val s = session ?: return
+            val why = sessionProblem(s)
+            if (why != null) { endSession(why.first, why.second); return }
+            main.postDelayed(this, 60_000)
+        }
+    }
+
+    private fun screenSummary(screen: Screen): String {
+        if (PilotRules.blocked(screen.pkg, appName(screen.pkg))) return "app=blocked pkg=${screen.pkg} contents not read"
+        val lines = screen.text.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(40)
+        return PilotRules.redact("app=${appName(screen.pkg)} pkg=${screen.pkg} " + lines.joinToString(" / ")).take(1400)
+    }
+
+    private fun nowScreen(): PilotResult {
+        val front = rootInActiveWindow?.packageName?.toString().orEmpty()
+        if (front.isNotEmpty() && PilotRules.blocked(front, appName(front)))
+            return PilotResult("", front, "app=blocked pkg=$front contents not read", "blocked")
+        val screen = readOnce()
+        return PilotResult("", screen.pkg, screenSummary(screen))
+    }
+
+    private fun sessionBar(s: DashSession) {
+        val until = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date(s.expiresAt))
+        show("Dash session${if (s.paused) " (paused)" else ""}: ${s.app} until $until. STOP ends it.", listOf("STOP"))
+    }
+
+    private fun sessionLog(s: DashSession, line: String) {
+        s.log.addLast(PilotRules.redact(line).take(160))
+        while (s.log.size > 50) s.log.removeFirst()
+    }
+
+    /** Why the session must end now (status to why), or null to carry on. */
+    private fun sessionProblem(s: DashSession): Pair<String, String>? {
+        if (System.currentTimeMillis() >= s.expiresAt) return "blocked" to "Dash session for ${s.app} expired, so I stopped."
+        if (!getSystemService(PowerManager::class.java).isInteractive || getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+            return "blocked" to "The phone locked, so I stopped the Dash session for ${s.app}."
+        val battery = registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+        val level = battery?.let { it.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) * 100 / it.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1) } ?: -1
+        val charging = battery?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, 0) == android.os.BatteryManager.BATTERY_STATUS_CHARGING
+        if (level in 0..14 && !charging) return "blocked" to "Battery is at $level percent, so I stopped the Dash session for ${s.app}."
+        val front = rootInActiveWindow?.packageName?.toString().orEmpty()
+        val launcher = packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+        val ime = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.substringBefore('/')
+        if (front.isNotEmpty() && front !in setOf(s.pkg, packageName, "com.android.systemui", launcher, ime)) {
+            if (PilotRules.blocked(front, appName(front))) return "blocked" to "A money, password or permission app came to the front, so I stopped the Dash session. Its contents were not read."
+            return "blocked" to "${appName(front)} came to the front, outside the Dash session scope (${s.app}), so I stopped."
+        }
+        return null
+    }
+
+    private fun endSession(status: String, why: String, report: Boolean = true) {
+        val s = session ?: return
+        session = null
+        main.removeCallbacks(heartbeat)
+        stopped = why
+        answers.offer(false)
+        hangUp()
+        show(why, null)
+        main.postDelayed({ if (session == null && !running) hide() }, 8000)
+        if (report && s.id.isNotEmpty()) DashReport.post(this, s.id, status, "$why actions=${s.actions} log=${s.log.takeLast(8).joinToString("; ")}")
+    }
+
+    /** Starts a bounded session on one app: Dash then sends one step at a time and sees each screen. */
+    fun sessionStart(id: String, appQuery: String, minutes: Int): PilotResult {
+        if (session != null) return PilotResult("A Dash session is already running for ${session!!.app}. Stop it first.", session!!.pkg, lastScreen, "needs_user")
+        if (running) return PilotResult("I'm already driving. Press STOP first.", lastPkg, lastScreen, "needs_user")
+        val want = appQuery.trim().lowercase()
+        val (label, pkg) = apps().firstOrNull { it.second == appQuery.trim() || it.first.lowercase() == want }
+            ?: apps().filter { want.isNotEmpty() && want in it.first.lowercase() }.minByOrNull { it.first.length }
+            ?: return PilotResult("There is no app called $appQuery on this phone.", "", "", "error")
+        if (PilotRules.blocked(pkg, label))
+            return PilotResult("I stay out of money, password and permission apps, so no Dash session for $label.", pkg, "app=blocked pkg=$pkg contents not read", "blocked")
+        val s = DashSession(id, label, pkg, System.currentTimeMillis() + minutes.coerceIn(1, 480) * 60_000L)
+        session = s
+        stopped = ""
+        sessionLog(s, "start $label ($pkg) for ${minutes.coerceIn(1, 480)} minutes")
+        sessionBar(s)
+        main.postDelayed(heartbeat, 60_000)
+        val opened = try { open(label, "") } catch (e: Stopped) { e.message!! }
+        settle()
+        val screen = try { nowScreen() } catch (e: Stopped) { PilotResult("", pkg, "contents not read", "blocked") }
+        sessionLog(s, "open -> $opened")
+        return PilotResult("Dash session started for $label ($pkg), ${minutes.coerceIn(1, 480)} minutes. Send one step at a time; risky taps still ask Martin. $opened", screen.pkg.ifEmpty { pkg }, screen.screen, if (screen.status == "blocked") "blocked" else "done")
+    }
+
+    fun sessionControl(action: String): PilotResult {
+        val s = session ?: return PilotResult("No Dash session is running.", lastPkg, lastScreen, "error")
+        return when (action) {
+            "pause" -> { s.paused = true; sessionLog(s, "paused"); sessionBar(s); PilotResult("Dash session for ${s.app} paused.", s.pkg, lastScreen, "needs_user") }
+            "resume" -> { s.paused = false; sessionLog(s, "resumed"); sessionBar(s); val sc = nowScreen(); PilotResult("Dash session for ${s.app} resumed.", sc.pkg, sc.screen, "done") }
+            "stop" -> { val log = s.log.takeLast(8).joinToString("; "); endSession("done", "Dash session for ${s.app} stopped.", report = false); PilotResult("Dash session stopped. actions=${s.actions} log=$log", s.pkg, lastScreen, "done") }
+            else -> { // status / heartbeat
+                val problem = sessionProblem(s)
+                if (problem != null) { endSession(problem.first, problem.second); return PilotResult(problem.second, s.pkg, lastScreen, problem.first) }
+                val sc = try { nowScreen() } catch (_: Stopped) { PilotResult("", s.pkg, "contents not read", "blocked") }
+                val left = ((s.expiresAt - System.currentTimeMillis()) / 60_000).coerceAtLeast(0)
+                PilotResult("Dash session ${if (s.paused) "paused" else "running"}: ${s.app} (${s.pkg}), $left minutes left, ${s.actions} actions, ${s.failures} failures in a row. log=${s.log.takeLast(8).joinToString("; ")}", sc.pkg, sc.screen, if (s.paused) "needs_user" else "done")
+            }
+        }
+    }
+
+    /** One Dash step inside the session: open/click/type/scroll/press/wait/done, then the new screen. */
+    fun sessionStep(text: String): PilotResult {
+        val s = session ?: return PilotResult("No Dash session is running. Start one first.", lastPkg, lastScreen, "error")
+        sessionProblem(s)?.let { endSession(it.first, it.second); return PilotResult(it.second, s.pkg, lastScreen, it.first) }
+        if (s.paused) return PilotResult("Dash session for ${s.app} is paused. Resume it first.", s.pkg, lastScreen, "needs_user")
+        val now = SystemClock.elapsedRealtime()
+        if (now - s.lastStepAt < 700) return PilotResult("Too fast: one step at a time.", s.pkg, lastScreen, "error")
+        s.lastStepAt = now
+        val step = PilotRules.parse(text.trim()) ?: return PilotResult("I don't understand that step. Use: open \"App\", click \"Name\", type #N \"text\", scroll down, press back, wait 1000, done \"summary\".", s.pkg, lastScreen, "error")
+        if (step.cmd == "done") {
+            val log = s.log.takeLast(8).joinToString("; ")
+            endSession("done", step.text, report = false)
+            return PilotResult("${step.text} actions=${s.actions} log=$log", s.pkg, lastScreen, "done")
+        }
+        if (step.cmd == "open") {
+            val want = step.text.trim().lowercase()
+            if (want != s.app.lowercase() && want != s.pkg.lowercase()) {
+                s.failures++
+                sessionLog(s, "open ${step.text} -> outside scope")
+                if (s.failures >= 5) endSession("error", "Dash kept asking outside the session scope, so I stopped.")
+                return PilotResult("Outside the session scope: only ${s.app} (${s.pkg}) may be opened.", s.pkg, lastScreen, "blocked")
+            }
+        } else {
+            val front = rootInActiveWindow?.packageName?.toString().orEmpty()
+            if (front.isNotEmpty() && front != s.pkg && front != packageName && front != "com.android.systemui")
+                return PilotResult("${appName(front)} is in front, not ${s.app}. Open ${s.app} first.", front, lastScreen, "blocked")
+        }
+        sessionBar(s)
+        val result = try {
+            val screen = read()
+            val out = act(step, screen)
+            settle()
+            out
+        } catch (e: Stopped) {
+            // Risky tap refused, blocked screen, STOP: the session ends rather than guessing on.
+            val why = e.message!!
+            sessionLog(s, "${text.trim().take(80)} -> $why")
+            if (session === s) endSession(if (why.contains("didn't do it") || why.contains("didn't send")) "needs_user" else "blocked", why, report = false)
+            return PilotResult(why, s.pkg, lastScreen, if (why.contains("didn't")) "needs_user" else "blocked")
+        } catch (_: Exception) { "that didn't work" }
+        s.actions++
+        val failed = Regex("didn't|doesn't|nothing|there is no|not a field|gone|no app|no field", RegexOption.IGNORE_CASE).containsMatchIn(result)
+        s.failures = if (failed) s.failures + 1 else 0
+        sessionLog(s, "${text.trim().take(80)} -> $result")
+        val sc = try { nowScreen() } catch (_: Stopped) { PilotResult("", s.pkg, "contents not read", "blocked") }
+        if (s.failures >= 5) {
+            endSession("error", "Five steps in a row didn't work, so I stopped the Dash session for ${s.app}.")
+            return PilotResult("$result Five failures in a row, session stopped.", sc.pkg, sc.screen, "error")
+        }
+        if (session === s) sessionBar(s)
+        return PilotResult(result, sc.pkg, sc.screen, if (sc.status == "blocked") "blocked" else if (failed) "error" else "done")
+    }
+
 
     // ------------------------------------------------------- teach and repeat
     @Volatile private var learning = false
@@ -629,7 +806,7 @@ class PilotService : AccessibilityService() {
             walk(root, pkg, items, out, seen)
         }
         if (out.isEmpty()) out.append("(this screen shows me no buttons or text)")
-        return Screen(front, PilotRules.listed(out.toString()).take(9000), items)
+        return Screen(front, PilotRules.listed(out.toString()).take(9000), items).also { lastPkg = it.pkg; lastScreen = screenSummary(it) }
     }
 
     private fun walk(n: AccessibilityNodeInfo, pkg: String, items: MutableList<Item>, out: StringBuilder, seen: MutableSet<String>, row: MutableList<String>? = null) {
@@ -737,8 +914,10 @@ class PilotService : AccessibilityService() {
     private fun appName(pkg: String) = try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString() } catch (_: Exception) { pkg }
 
     private fun guard(pkg: String) {
-        if (PilotRules.blocked(pkg, appName(pkg)))
+        if (PilotRules.blocked(pkg, appName(pkg))) {
+            lastPkg = pkg; lastScreen = "app=blocked pkg=$pkg contents not read"
             throw Stopped("I stay out of money, password and permission screens. Please do that part yourself.")
+        }
     }
 
     // --------------------------------------------------------------- acting
@@ -898,36 +1077,50 @@ class PilotService : AccessibilityService() {
     // --------------------------------------------------------------- asking
     private fun ask(routes: MutableList<PilotRoute>, user: String): String {
         refused = 0
+        refusedDetail = ""
         val said = PilotRules.quickest(routes, 6_000, { check(); SystemClock.sleep(2_000) }) { r ->
             check()
-            var c: HttpURLConnection? = null
-            try {
-                c = URL(r.url).openConnection() as HttpURLConnection
-                calls.add(c)
-                c.instanceFollowRedirects = false // the key goes nowhere else
-                c.connectTimeout = 8_000
-                c.readTimeout = 25_000
-                c.requestMethod = "POST"
-                c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/json")
-                c.setRequestProperty("Authorization", "Bearer ${r.key}")
-                val messages = JSONArray().put(JSONObject().put("role", "system").put("content", PilotRules.PROMPT)).put(JSONObject().put("role", "user").put("content", user))
-                val body = JSONObject(r.body.toString()).put("messages", messages).put("stream", false)
-                c.outputStream.use { it.write(body.toString().toByteArray()) }
-                if (c.responseCode != 200) { refused = c.responseCode; return@quickest null }
-                val text = JSONObject(c.inputStream.bufferedReader().readText()).getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content")
-                val plain = text.replace(Regex("(?s)<think>.*?</think>"), "").trim()
-                if (plain.isNotEmpty() && plain != "null") return@quickest plain
-            } catch (_: Exception) {
-                // this one is busy or away: the next one answers
-            } finally {
-                c?.let { calls.remove(it); it.disconnect() }
+            val messages = JSONArray().put(JSONObject().put("role", "system").put("content", PilotRules.PROMPT)).put(JSONObject().put("role", "user").put("content", user))
+            var body = JSONObject(r.body.toString()).put("messages", messages).put("stream", false).toString()
+            var retried = false
+            while (true) {
+                var c: HttpURLConnection? = null
+                try {
+                    c = URL(r.url).openConnection() as HttpURLConnection
+                    calls.add(c)
+                    c.instanceFollowRedirects = false // the key goes nowhere else
+                    c.connectTimeout = 8_000
+                    c.readTimeout = 25_000
+                    c.requestMethod = "POST"
+                    c.doOutput = true
+                    c.setRequestProperty("Content-Type", "application/json")
+                    c.setRequestProperty("Authorization", "Bearer ${r.key}")
+                    c.outputStream.use { it.write(body.toByteArray()) }
+                    if (c.responseCode != 200) {
+                        refused = c.responseCode
+                        val said = try { c.errorStream?.bufferedReader()?.readText()?.take(4000).orEmpty() } catch (_: Exception) { "" }
+                        val model = JSONObject(r.body.toString()).optString("model")
+                        refusedDetail = PilotRules.providerDetail(refused, said, model)
+                        // Some models refuse reasoning_effort with a bare 400: drop it and ask once more.
+                        val simpler = if (!retried) PilotRules.withoutReasoning(body)?.takeIf { PilotRules.retryWithoutReasoning(refused, body) } else null
+                        if (simpler != null) { body = simpler; retried = true; continue }
+                        return@quickest null
+                    }
+                    val text = JSONObject(c.inputStream.bufferedReader().readText()).getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content")
+                    val plain = text.replace(Regex("(?s)<think>.*?</think>"), "").trim()
+                    if (plain.isNotEmpty() && plain != "null") return@quickest plain
+                    return@quickest null
+                } catch (_: Exception) {
+                    // this one is busy or away: the next one answers
+                    return@quickest null
+                } finally {
+                    c?.let { calls.remove(it); it.disconnect() }
+                }
             }
-            null
         }
         hangUp() // whoever is still thinking about this screen
         check()
-        return said ?: throw Stopped(PilotRules.silent(refused))
+        return said ?: throw Stopped(PilotRules.silent(refused, refusedDetail))
     }
 
     /** Your yes, on Ultron's own bar. No answer in 30 seconds means no. */

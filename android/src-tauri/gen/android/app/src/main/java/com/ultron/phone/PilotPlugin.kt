@@ -29,6 +29,15 @@ class FlyArgs {
 }
 
 @InvokeArg
+class SessionArgs {
+    var id: String = ""
+    var action: String = ""
+    var app: String = ""
+    var minutes: Int = 60
+    var text: String = ""
+}
+
+@InvokeArg
 class LessonArgs {
     var name: String = ""
 }
@@ -58,7 +67,32 @@ class PilotPlugin(private val activity: Activity) : Plugin(activity) {
         val routes = args.routes.filter { val u = Uri.parse(it.url); u.scheme == "https" && u.authority in CLOUDS && u.path?.endsWith("/chat/completions") == true }
             .map { PilotRoute(it.url, it.key, JSONObject(it.body)) }
         if (routes.isEmpty() || args.request.isBlank()) return invoke.reject("no AI")
-        work.execute { invoke.resolve(JSObject().apply { put("said", service.fly(args.request, routes)) }) }
+        work.execute {
+            val r = service.fly(args.request, routes)
+            invoke.resolve(JSObject().apply { put("said", r.said); put("pkg", r.pkg); put("screen", r.screen); put("status", r.status) })
+        }
+    }
+
+    /** Dash eyes-and-hands session: start/stop/pause/resume/status on one app (PilotService). */
+    @Command
+    fun session(invoke: Invoke) {
+        val args = invoke.parseArgs(SessionArgs::class.java)
+        val service = PilotService.on ?: return invoke.reject("off")
+        work.execute {
+            val r = if (args.action == "start") service.sessionStart(args.id, args.app, args.minutes) else service.sessionControl(args.action)
+            invoke.resolve(JSObject().apply { put("said", r.said); put("pkg", r.pkg); put("screen", r.screen); put("status", r.status) })
+        }
+    }
+
+    /** One Dash step inside the session; answers with the result and the new screen. */
+    @Command
+    fun step(invoke: Invoke) {
+        val args = invoke.parseArgs(SessionArgs::class.java)
+        val service = PilotService.on ?: return invoke.reject("off")
+        work.execute {
+            val r = service.sessionStep(args.text)
+            invoke.resolve(JSObject().apply { put("said", r.said); put("pkg", r.pkg); put("screen", r.screen); put("status", r.status) })
+        }
     }
 
     /** Watches you do a task once and keeps it under [LessonArgs.name]. No AI sees any of it. */

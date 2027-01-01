@@ -40,12 +40,12 @@ object PilotRules {
         return apps.filter { said.startsWith(it, ignoreCase = true) && NEXT.containsMatchIn(said.substring(it.length)) }.maxByOrNull { it.length }
     }
 
-    /** Why no AI answered, from the last code one of them sent. */
-    fun silent(code: Int): String = when (code) {
+    /** Why no AI answered, from the last code one of them sent, with its own words when it sent any. */
+    fun silent(code: Int, detail: String = ""): String = when (code) {
         429, 402 -> "My AI's limit is used up for now. Try again later, or add another free key in Settings, AI and keys."
         401, 403 -> "My AI key wasn't accepted. Please check it in Settings, AI and keys."
         0 -> "None of my AIs answered. Try again in a moment." // no answer in time, or an empty one
-        else -> "None of my AIs answered (error $code). Try again in a moment."
+        else -> "None of my AIs answered (error $code${if (detail.isBlank()) "" else ": $detail"}). Try again in a moment."
     }
 
     private val RESULT = Regex("""(?:=|\b(?:is|equals|shows?))\s*(-?\d[\d,.]*)""", RegexOption.IGNORE_CASE)
@@ -218,4 +218,27 @@ press enter"""
 
     /** A box for a code, PIN or password, by its words or its code name. */
     fun secretField(label: String, codeName: String): Boolean = SECRET.containsMatchIn("$label ${words(codeName)}")
+
+    // ------------------------------------------------------- provider errors
+    /** A provider's error body as one safe line: its message, never a key, capped. */
+    fun providerDetail(status: Int, body: String, model: String = ""): String {
+        val raw = Regex("\"message\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").find(body)?.groupValues?.get(1)
+            ?.replace("\\\"", "\"")?.replace("\\\\", "\\") ?: body
+        var t = raw.replace(Regex("\\s+"), " ").trim().take(240)
+        t = t.replace(Regex("\\b(?:sk-[A-Za-z0-9_-]{8,}|nvapi-\\S+|AIza\\S+|AQ\\.\\S+|Bearer\\s+\\S+)"), "[hidden]")
+        t = redact(t)
+        val who = if (model.isBlank()) "" else "model $model: "
+        return if (t.isBlank() || t.startsWith("{")) "$who" + "HTTP $status" else "$who$t"
+    }
+
+    /** The request body without reasoning_effort, or null when it had none. Some models refuse it with a 400. */
+    fun withoutReasoning(body: String): String? {
+        if (!body.contains("\"reasoning_effort\"")) return null
+        val out = body.replace(Regex(",?\\s*\"reasoning_effort\"\\s*:\\s*\"[^\"]*\""), "")
+            .replace(Regex("\{\\s*,"), "{").replace(Regex(",\\s*}"), "}")
+        return out.takeIf { it != body && !it.contains("\"reasoning_effort\"") }
+    }
+
+    /** Worth one retry without reasoning_effort? Only a 400 that had the field to drop. */
+    fun retryWithoutReasoning(status: Int, body: String): Boolean = status == 400 && withoutReasoning(body) != null
 }

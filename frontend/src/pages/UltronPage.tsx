@@ -31,7 +31,8 @@ import { hydrateVault } from '../lib/vault';
 import { parseCommand, runCommand, takeDeepLink } from '../lib/commands';
 import { dropReply, noticeCommand, replyWaits } from '../lib/notices';
 import { routineCommand } from '../lib/routines';
-import { fly, pilotState, whenPilotReady } from '../lib/pilot';
+import { dashSession, dashStep, fly, pilotState, whenPilotReady } from '../lib/pilot';
+import { DashReporter, pilotStatus } from '../lib/dashBridge';
 import { lessons, parseTask, runTask } from '../lib/teach';
 import { facts, HANDS_NOTE, HANDS_SAID, memoryCommand, memoryNote, recitesHands } from '../lib/skills';
 import { PhoneVision } from '../components/PhoneVision';
@@ -1068,8 +1069,8 @@ export function UltronPage() {
   }, []);
 
   // ------------------------------------------------------------- conversation
-  const respond = useCallback(
-    async (text: string, spoken = false) => {
+  const respondInner = useCallback(
+    async (text: string, spoken = false, dash?: DashReporter) => {
       const runId = ++runIdRef.current;
       const abort = new AbortController();
       abortRef.current = abort;
@@ -1087,11 +1088,13 @@ export function UltronPage() {
       if (view) {
         setVision(view !== 'off');
         if (view !== 'on' && view !== 'off') setCam(view);
+        dash?.finish('done', `Camera ${view}.`);
         abortRef.current = null;
         return resume();
       }
       if (onNativePhone() && /^\W*(start |open |turn on )?pilot( mode)?( on)?\W*$/i.test(text)) {
         if (!flyingRef.current) tapPilot();
+        dash?.finish('needs_user', 'Pilot card shown in Ultron; Martin may need to allow Pilot.');
         abortRef.current = null;
         return go('idle');
       }
@@ -1104,6 +1107,7 @@ export function UltronPage() {
         const state = await pilotState();
         if (state !== 'ready') {
           setPilotCard(state);
+          dash?.finish('needs_user', 'Pilot is off. Martin needs to allow Ultron Pilot in Android Accessibility settings.');
           abortRef.current = null;
           return go('idle');
         }
@@ -1121,6 +1125,7 @@ export function UltronPage() {
         (command && (await runCommand(command)));
       if (runId !== runIdRef.current) return;
       if (did) {
+        dash?.finish('done', did);
         say({ role: 'ultron', text: did });
         go('speaking');
         await playBrowser(did, runId);
@@ -1129,7 +1134,12 @@ export function UltronPage() {
         return resume();
       }
       if (onPhone() && flyingRef.current) {
-        const said = await fly(text, loadLink(), abort.signal);
+        const flown = await fly(text, loadLink(), abort.signal);
+        const said = flown.said;
+        dash?.finish(
+          flown.status === 'needs_user' || flown.status === 'blocked' || flown.status === 'error' ? flown.status : pilotStatus(said),
+          `${said}${flown.screen ? ` Screen: ${flown.screen}` : ''}`,
+        );
         if (runId !== runIdRef.current) return;
         say({ role: 'ultron', text: said });
         go('speaking');
@@ -1141,17 +1151,19 @@ export function UltronPage() {
       const back = !onWebPhone() || isSynced() || (await relink());
       if (runId !== runIdRef.current) return;
       if (!back) {
+        dash?.finish('needs_user', loadLink().key ? 'PC is not answering.' : 'PC is not linked.');
         say({ role: 'system', text: loadLink().key ? 'Your PC isn’t answering. Check that it is on, Ultron is running, and Tailscale is connected on both.' : 'Link your PC first: Settings, Your PC.' });
         abortRef.current = null;
         return resume();
       }
       if (NEW_CHAT.test(text)) {
         if (onPhone()) {
-          if (!keepChats(newChat)) return resume();
+          if (!keepChats(newChat)) { dash?.finish('blocked', 'Could not start a fresh chat.'); return resume(); }
           setLog([]);
         } else localStorage.setItem(FRESH_KEY, String(Date.now() / 1000));
         historyRef.current = [];
         replyRef.current = '';
+        dash?.finish('done', 'Fresh start.');
         say({ role: 'ultron', text: 'Fresh start.' });
         abortRef.current = null;
         return resume();
@@ -1211,6 +1223,7 @@ export function UltronPage() {
         // No permission, or another app holds the camera: say so, or the AI answers without a picture.
         const blind = onWebPhone() ? 'My camera shows me nothing. Allow the camera for this page, or close it and open it again.' : 'My camera shows me nothing. Allow the camera for Ultron in Android’s settings, or close it and open it again.';
         historyRef.current.pop(); // nobody answered this question
+        dash?.finish('needs_user', blind);
         say({ role: 'ultron', text: blind });
         go('speaking');
         await playBrowser(blind, runId);
@@ -1238,6 +1251,7 @@ export function UltronPage() {
         : phoneRoutes(loadLink(), pcKeys(), messages, image, (await gemmaState()).state === 'ready', { temperature: body.temperature, max_tokens: body.max_tokens });
       if (runId !== runIdRef.current) return;
       if (!isSynced() && !alone.length) {
+        dash?.finish('needs_user', 'Ultron needs a brain first: link the PC, add a free AI key, or use Gemma.');
         historyRef.current.pop();
         say({ role: 'system', text: 'I need a brain first: link your PC, add a free AI key, or use Gemma on this phone.' });
         setSetup('start');
@@ -1420,9 +1434,30 @@ export function UltronPage() {
       markSpoke();
       setAwakeUntil(awakeRef.current);
       abortRef.current = null;
+      if (full) dash?.finish('done', cleanForSpeech(full));
+      else dash?.finish('error', [...new Set(reasons)].join(' ') || lastError || 'No answer: every brain failed.');
       resume();
     },
     [go, keepChats, orbBeat, playBrowser, playKokoro, relink, resume, say],
+  );
+
+  /**
+   * Every request, with a Dash reporter when it came from a deep link: exactly
+   * one terminal status goes back, even on paths respondInner returns early
+   * from (interrupted, superseded) or throws on. Typed/voice: no reporter.
+   */
+  const respond = useCallback(
+    async (text: string, spoken = false, dash?: DashReporter) => {
+      dash?.running();
+      try {
+        await respondInner(text, spoken, dash);
+      } catch (e) {
+        dash?.finish('error', `Ultron hit a problem: ${(e as Error).message ?? e}`);
+        return;
+      }
+      dash?.finish('error', 'Stopped before finishing (interrupted or replaced by another request).');
+    },
+    [respondInner],
   );
 
   /** Speak a server event (fired reminder, morning brief) without asking the model. */
@@ -1639,11 +1674,11 @@ export function UltronPage() {
     else void startMic();
   }, [interrupt, resume, startMic, stopMic]);
 
-  const ask = (t: string) => {
+  const ask = (t: string, dash?: DashReporter) => {
     interrupt();
     stopEars();
     if (onWebPhone()) wakeSound(); // a typed question may be the first tap: its answer needs sound too
-    void respond(t);
+    void respond(t, false, dash);
   };
   /** Open, start or delete a saved chat, and show it with its own context. */
   const showChat = (change: () => Chats) => {
@@ -1674,23 +1709,54 @@ export function UltronPage() {
   };
   // A command another app handed Ultron as a ultron://command link (lib/commands.ts):
   // run it exactly as if typed, so instant commands, chat and Pilot's own
-  // ask-before-sending/buying/deleting prompts all still apply. Checked when
-  // Ultron opens and whenever it comes back to the front, which is when a
-  // link brings it there; never while the first-run setup is up.
+  // ask-before-sending/buying/deleting prompts all still apply. With an id,
+  // Dash gets received/running and exactly one terminal status back as a
+  // notification (lib/dashBridge.ts), including setup-incomplete and Pilot-off.
+  // mode=session/step is Dash's eyes-and-hands loop: one app, bounded minutes,
+  // one step at a time, each answer carrying the redacted screen.
   useEffect(() => {
-    if (!onNativePhone() || setup) return;
+    if (!onNativePhone()) return;
     let live = true;
     const check = () =>
       void takeDeepLink().then(async (c) => {
         if (!live || !c) return;
+        const dash = c.id
+          ? new DashReporter(c.id, (m) => say({ role: 'system', text: m }))
+          : undefined;
+        if (setup) {
+          dash?.finish('needs_user', 'Ultron setup is not finished yet. Martin needs to finish setup, then Dash can resend.');
+          say({ role: 'system', text: 'Dash sent a command, but setup is not finished yet.' });
+          return;
+        }
+        if (c.mode === 'session' || c.mode === 'step') {
+          const state = await pilotState();
+          if (!live) return;
+          if (state !== 'ready') {
+            setPilotCard(state);
+            dash?.finish('needs_user', 'Pilot is off. Martin needs to allow Ultron Pilot in Android Accessibility settings.');
+            return;
+          }
+          dash?.running(c.mode === 'session' ? `Session ${c.action} ${c.app}`.trim() : `Step: ${c.text}`);
+          const r = c.mode === 'session' ? await dashSession(c.action || 'status', c.id, c.app, c.minutes) : await dashStep(c.text);
+          say({ role: 'ultron', text: r.said });
+          dash?.finish(
+            r.status === 'needs_user' || r.status === 'blocked' || r.status === 'error' ? r.status : pilotStatus(r.said),
+            `${r.said}${r.screen ? ` Screen: ${r.screen}` : ''}`,
+          );
+          return;
+        }
         if (c.pilot && !flyingRef.current) {
           const state = await pilotState();
           if (!live) return;
-          if (state !== 'ready') return setPilotCard(state); // Pilot is off: its card says how to allow it
+          if (state !== 'ready') {
+            setPilotCard(state); // Pilot is off: its card says how to allow it
+            dash?.finish('needs_user', 'Pilot is off. Martin needs to allow Ultron Pilot in Android Accessibility settings.');
+            return;
+          }
           flyingRef.current = true;
           setFlying(true);
         }
-        ask(c.text);
+        ask(c.text, dash);
       });
     check();
     const back = () => document.visibilityState === 'visible' && check();

@@ -28,17 +28,40 @@ export const pilotRoutes = (link: PhoneLink, pc = pcKeys()) =>
     'url' in r ? [{ url: r.url, key: r.key, body: JSON.stringify(r.body) }] : [],
   );
 
-/** Does the request; resolves to what Ultron says at the end. */
-export async function fly(request: string, link: PhoneLink, signal: AbortSignal): Promise<string> {
+export type PilotResult = { said: string; pkg: string; screen: string; status: string };
+const result = (r: Partial<PilotResult>): PilotResult => ({ said: r.said ?? '', pkg: r.pkg ?? '', screen: r.screen ?? '', status: r.status ?? '' });
+
+/** Does the request; resolves to what Ultron says, where it ended up, and the final screen. */
+export async function fly(request: string, link: PhoneLink, signal: AbortSignal): Promise<PilotResult> {
   const ways = pilotRoutes(link);
-  if (!ways.length) return 'Pilot needs an AI key. Add a free one in Settings.';
+  if (!ways.length) return result({ said: 'Pilot needs an AI key. Add a free one in Settings.', status: 'needs_user' });
   const halt = () => void invoke('plugin:ultronpilot|halt').catch(() => undefined);
   signal.addEventListener('abort', halt);
   try {
-    return (await invoke<{ said: string }>('plugin:ultronpilot|fly', { request, routes: ways })).said;
+    return result(await invoke<Partial<PilotResult>>('plugin:ultronpilot|fly', { request, routes: ways }));
   } catch (e) {
-    return errorText(e) === 'off' ? 'Pilot is switched off in Android’s Accessibility settings.' : 'Pilot couldn’t start. Check your AI key in Settings.';
+    return result({ said: errorText(e) === 'off' ? 'Pilot is switched off in Android’s Accessibility settings.' : 'Pilot couldn’t start. Check your AI key in Settings.', status: 'needs_user' });
   } finally {
     signal.removeEventListener('abort', halt);
+  }
+}
+
+/**
+ * Dash eyes-and-hands session (PilotService): one app, bounded minutes, one
+ * step at a time, each answer carrying the redacted screen Dash decides from.
+ * Risky taps still ask Martin on Ultron's bar; blocked apps are never read.
+ */
+export async function dashSession(action: string, id: string, app = '', minutes = 60): Promise<PilotResult> {
+  try {
+    return result(await invoke<Partial<PilotResult>>('plugin:ultronpilot|session', { id, action, app, minutes, text: '' }));
+  } catch (e) {
+    return result({ said: errorText(e) === 'off' ? 'Pilot is switched off in Android’s Accessibility settings.' : 'Pilot couldn’t start the Dash session.', status: 'needs_user' });
+  }
+}
+export async function dashStep(text: string): Promise<PilotResult> {
+  try {
+    return result(await invoke<Partial<PilotResult>>('plugin:ultronpilot|step', { id: '', action: '', app: '', minutes: 0, text }));
+  } catch (e) {
+    return result({ said: errorText(e) === 'off' ? 'Pilot is switched off in Android’s Accessibility settings.' : 'Pilot couldn’t do that step.', status: 'needs_user' });
   }
 }

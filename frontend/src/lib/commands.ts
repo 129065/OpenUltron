@@ -44,6 +44,13 @@ const PIECE = String.raw`(?:(?:the|this|my) )?(?:song|track|music|video|playback
 
 const alarm = (at: Date | null, text = ''): Command | null =>
   at && { action: 'alarm', hour: at.getHours(), minute: at.getMinutes(), text: text.trim() };
+/** "tomorrow at 8 am": the clock app only takes an hour, so it must be the next time that hour comes (within a day). */
+function alarmTomorrow(clock: string, now: Date, text = ''): Command | null {
+  const from = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, -1);
+  const at = nextClock(clock, from, true);
+  if (!at) return null;
+  return at.getTime() - now.getTime() > 24 * 3600_000 ? { action: 'toofar' } : alarm(at, text);
+}
 // A reminder is an alarm or timer with your words on it: the clock app rings on time, also after a restart.
 // ponytail: so it reaches 24 hours ahead; later days need the calendar.
 const DAY = 24 * 3600_000;
@@ -74,7 +81,10 @@ const RULES: Rule[] = [
   ['(?:set (?:the |my )?|turn (?:the |my )?)?volume (?:to |at )?(\\d{1,3})\\s*(?:%|percent)?', (m) => (Number(m[1]) <= 100 ? { action: 'volume', number: Number(m[1]) } : null)],
   ['mute(?: (?:the )?(?:sound|volume|music|phone))?', () => ({ action: 'volume', number: 0 })],
   [`(?:turn|switch) (on|off) ${LIGHT}|(enable|disable) ${LIGHT}|(?:turn |switch )?${LIGHT} (on|off)`, (m) => torch(m[1] ?? m[2] ?? m[3])],
+  [`(?:set|create|make) (?:an |my )?alarm (?:for )?tomorrow (?:at )?${CLOCK}(?: (?:called|named|for|to) (.{1,60}))?`, (m, now) => alarmTomorrow(m[1], now, m[2])],
+  [`(?:set|create|make) (?:an |my )?alarm (?:for |at )?${CLOCK} tomorrow(?: (?:called|named|for|to) (.{1,60}))?`, (m, now) => alarmTomorrow(m[1], now, m[2])],
   [`(?:set|create|make) (?:an |my )?alarm (?:for |at )?${CLOCK}(?: (?:called|named|for|to) (.{1,60}))?`, (m, now) => alarm(nextClock(m[1], now), m[2])],
+  [`wake me(?: up)? tomorrow at ${CLOCK}`, (m, now) => alarmTomorrow(m[1], now, 'Wake up')],
   [`wake me(?: up)? at ${CLOCK}`, (m, now) => alarm(nextClock(m[1], now, true), 'Wake up')],
   [
     `(?:(?:set|start) (?:a |an )?)?(?:timer (?:for |of )?${SPAN}|${SPAN} timer)`,
@@ -127,14 +137,15 @@ export function parseCommand(said: string, linked = false, now = new Date()): Co
  * ultron://command?text=… (&mode=pilot for Pilot), waiting to be run as if
  * typed (DeepLink.kt). Null when no link is waiting. Taking it clears it.
  */
-export const takeDeepLink = (): Promise<{ text: string; pilot: boolean } | null> =>
-  invoke<{ text?: string; pilot?: boolean }>('plugin:ultroncommand|deeplink').then(
-    (r) => (r.text ? { text: r.text, pilot: !!r.pilot } : null),
+export type DeepLink = { text: string; pilot: boolean; id: string; mode: string; action: string; app: string; minutes: number };
+export const takeDeepLink = (): Promise<DeepLink | null> =>
+  invoke<Partial<DeepLink>>('plugin:ultroncommand|deeplink').then(
+    (r) => (r.text || r.mode === 'session' ? { text: r.text ?? '', pilot: !!r.pilot, id: r.id ?? '', mode: r.mode ?? '', action: r.action ?? '', app: r.app ?? '', minutes: r.minutes ?? 60 } : null),
     () => null,
   );
 
 /** Does it. What Ultron says, or null when the phone can't (no such app): then the AI gets the sentence. */
 export const runCommand = (c: Command): Promise<string | null> =>
   c.action === 'brief' ? brief(c.text ?? '') :
-  c.action === 'toofar' ? Promise.resolve('I can set reminders up to 24 hours ahead for now.') :
+  c.action === 'toofar' ? Promise.resolve('I can set that up to 24 hours ahead for now.') :
   invoke<{ said?: string }>('plugin:ultroncommand|run', c).then((r) => r.said || null, () => null);

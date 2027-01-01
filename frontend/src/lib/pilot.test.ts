@@ -11,7 +11,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { loadLink } from './phone';
-import { fly, pilotRoutes, whenPilotReady } from './pilot';
+import { dashSession, dashStep, fly, pilotRoutes, whenPilotReady } from './pilot';
 
 const NV = `nvapi-${'a'.repeat(40)}`;
 const link = { ...loadLink(), nvidia: NV, gemmaFirst: true };
@@ -47,19 +47,28 @@ it('hands the request and only cloud AIs to the phone', async () => {
   expect(pilotRoutes(link, {}).length).toBeGreaterThan(0);
   // A model that can find its way around a phone, not the light one that taps at random.
   expect(JSON.parse(pilotRoutes(link, {})[0].body).model).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
-  expect(await fly('set an alarm', link, new AbortController().signal)).toBe('Alarm set.');
+  expect((await fly('set an alarm', link, new AbortController().signal)).said).toBe('Alarm set.');
   expect(native.calls[0]).toMatchObject(['plugin:ultronpilot|fly', { request: 'set an alarm' }]);
 });
 
 it('says what is missing', async () => {
   native.calls.length = 0;
-  expect(await fly('x', { ...link, nvidia: '' }, new AbortController().signal)).toContain('AI key');
+  expect((await fly('x', { ...link, nvidia: '' }, new AbortController().signal)).said).toContain('AI key');
   expect(native.calls).toEqual([]);
   native.fail = true;
-  expect(await fly('x', link, new AbortController().signal)).toContain('switched off');
+  expect((await fly('x', link, new AbortController().signal)).said).toContain('switched off');
 });
 
 it('has a second AI to ask when Google’s first one is overloaded', () => {
   const google = pilotRoutes({ ...link, nvidia: '', google: 'AIza-fake' }, {}).map((r) => JSON.parse(r.body).model);
   expect(google).toEqual(['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+});
+
+it('hands Dash session and step commands to Pilot', async () => {
+  native.fail = false;
+  native.calls.length = 0;
+  await dashSession('start', 'req-1', 'Clock', 480);
+  await dashStep('click "Alarm"');
+  expect(native.calls[0]).toEqual(['plugin:ultronpilot|session', { id: 'req-1', action: 'start', app: 'Clock', minutes: 480, text: '' }]);
+  expect(native.calls[1]).toEqual(['plugin:ultronpilot|step', { id: '', action: '', app: '', minutes: 0, text: 'click "Alarm"' }]);
 });

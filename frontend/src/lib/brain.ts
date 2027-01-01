@@ -197,7 +197,12 @@ const NO_CORS = /^https:\/\/(integrate\.api\.nvidia\.com|api\.anthropic\.com|api
 
 async function* web(url: string, key: string, body: string, signal: AbortSignal): AsyncGenerator<string> {
   const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body, signal });
-  if (!r.ok || !r.body) throw new Error(String(r.status));
+  if (!r.ok || !r.body) {
+    const said = r.body ? await r.text().catch(() => '') : '';
+    let model = '';
+    try { model = JSON.parse(body).model ?? ''; } catch { /* not ours to fix here */ }
+    throw new Error(providerError(r.status, said, model));
+  }
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = '';
   for (;;) {
@@ -227,19 +232,55 @@ export async function* answer(route: Route, messages: Msg[], image: string | nul
   const quiet = new AbortController();
   const timer = setTimeout(() => quiet.abort(new Error('slow')), PATIENCE);
   const both = AbortSignal.any([signal, quiet.signal]);
-  const body = JSON.stringify({ ...route.body, stream: true });
+  let body: Record<string, unknown> = { ...route.body, stream: true };
+  let yielded = false;
   try {
-    for await (const line of NO_CORS.test(route.url)
-      ? native('cloud', { url: route.url, key: route.key, body }, both)
-      : web(route.url, route.key, body, both)) {
-      const text = sseText(line);
-      if (!text) continue;
-      clearTimeout(timer);
-      yield text;
+    for (;;) {
+      try {
+        for await (const line of NO_CORS.test(route.url)
+          ? native('cloud', { url: route.url, key: route.key, body: JSON.stringify(body) }, both)
+          : web(route.url, route.key, JSON.stringify(body), both)) {
+          const text = sseText(line);
+          if (!text) continue;
+          clearTimeout(timer);
+          yielded = true;
+          yield text;
+        }
+        return;
+      } catch (e) {
+        // Some models refuse reasoning_effort (or another field) with a bare 400:
+        // drop what they named and ask once more, only before any answer arrived.
+        const simpler = !yielded && retryBody(body, errorText(e));
+        if (!simpler) throw e;
+        body = simpler;
+      }
     }
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** A provider's error as "400: model x: its own words", never a key, capped. */
+export function providerError(status: number, body: string, model = ''): string {
+  let said = body;
+  try {
+    const j = JSON.parse(body);
+    said = j.error?.message || j.message || body;
+  } catch { /* plain text */ }
+  const clean = String(said).replace(/\s+/g, ' ').trim().slice(0, 240)
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|nvapi-\S+|AIza\S+|AQ\.\S+|Bearer\s+\S+)/g, '[hidden]');
+  return `${status}: ${model ? `model ${model}: ` : ''}${clean && !clean.startsWith('{') ? clean : `HTTP ${status}`}`;
+}
+
+/** The body to retry a 400 with, or null: drop reasoning_effort, or a field the provider named. */
+export function retryBody(body: Record<string, unknown>, error: string): Record<string, unknown> | null {
+  if (!/^400\b/.test(error)) return null;
+  const named = ['reasoning_effort', 'temperature', 'max_tokens', 'max_completion_tokens'].filter((f) => f in body && error.includes(f));
+  const drop = named.length ? named : 'reasoning_effort' in body ? ['reasoning_effort'] : [];
+  if (!drop.length) return null;
+  const out = { ...body };
+  for (const f of drop) delete out[f];
+  return out;
 }
 
 /** An error's own words. Android's plugins reject with an object that isn't an Error: String() of it says nothing. */
@@ -248,12 +289,13 @@ export const errorText = (e: unknown): string => String((e as Error)?.message ??
 /** Why it didn't answer, in words that say what to do. */
 export function why(name: string, e: unknown): string {
   const m = errorText(e);
-  if (/^40[13]$/.test(m) || (name === 'Google' && m === '400')) return `${name} didn’t accept the key. Copy it again, or make a new one. A brand-new key can take a minute to start working.`;
-  if (/^4(00|29)$/.test(m) && /^(Claude|OpenAI)$/.test(name)) return `${name} refused. Check that you have enough credits there, then try again.`;
-  if (m === '402') return `${name} says this key is out of credit.`;
-  if (m === '429') return `${name}’s limit is used up for now. Try again later, or add another key.`;
-  if (/^4\d\d$/.test(m)) return `${name} didn’t understand the request (${m}).`;
-  if (/^5\d\d$|slow|Timeout/i.test(m)) return `${name} is busy right now. Try again in a moment.`;
+  const code = m.match(/^(\d{3})\b/)?.[1] ?? '';
+  const detail = m.replace(/^\d{3}:?\s*/, '');
+  if (/^40[13]$/.test(code) || (name === 'Google' && code === '400' && /api key|API_KEY/i.test(m))) return `${name} didn’t accept the key. Copy it again, or make a new one. A brand-new key can take a minute to start working.`;
+  if (code === '402') return `${name} says this key is out of credit.`;
+  if (code === '429') return /^(Claude|OpenAI)$/.test(name) ? `${name} refused. Check that you have enough credits there, then try again.` : `${name}’s limit is used up for now. Try again later, or add another key.`;
+  if (/^4\d\d$/.test(code)) return `${name} refused the request (${code}${detail && detail !== m ? `: ${detail}` : ''}).`;
+  if (/^5\d\d$|slow|Timeout/i.test(m)) return `${name} is busy right now. Try again in a moment.${detail && code ? ` (${code}: ${detail})` : ''}`;
   if (/fetch|network|UnknownHost|Connect|Socket/i.test(m)) return `${name} can’t be reached. Check your internet.`;
   return m.startsWith(name) ? m : `${name} didn’t answer (${m}).`;
 }
@@ -267,7 +309,7 @@ export async function tryKey(link: PhoneLink, p: Provider, key: string): Promise
     return '';
   } catch (e) {
     // The free limit or a busy moment: the key itself is fine.
-    return /^(429|5\d\d)$/.test((e as Error).message) ? '' : why(CLOUDS[p].name, e);
+    return /^(429|5\d\d)\b/.test((e as Error).message) ? '' : why(CLOUDS[p].name, e);
   }
 }
 

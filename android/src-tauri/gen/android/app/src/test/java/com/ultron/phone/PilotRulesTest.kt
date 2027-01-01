@@ -121,6 +121,7 @@ class PilotRulesTest {
         assertTrue("key" in PilotRules.silent(401))
         assertTrue("(error 503). Try again" in PilotRules.silent(503)) // the code, so a report says why (issue #312)
         assertFalse("error" in PilotRules.silent(0))
+        assertTrue("model m1: reasoning_effort unsupported" in PilotRules.silent(400, "model m1: reasoning_effort unsupported"))
     }
 
     @Test fun aResultMustBeOnTheScreen() {
@@ -137,5 +138,23 @@ class PilotRulesTest {
         assertEquals("9", PilotRules.unproved("5 + 4 = 9", "#9 button \"Clear\"\ntext \"55\""))
         assertEquals(null, PilotRules.unproved("5 + 4 = 9", "#3 button \"= 9\""))
         assertEquals("9", PilotRules.unproved("5 + 4 = 9", "#3 button \"9\"\nbutton \"= 55\""))
+    }
+
+    @Test fun providerErrorsKeepDetailWithoutKeys() {
+        val body = "{\"error\":{\"message\":\"reasoning_effort is not supported for this model\"}}"
+        assertEquals("model m1: reasoning_effort is not supported for this model", PilotRules.providerDetail(400, body, "m1"))
+        assertFalse("sk-or" in PilotRules.providerDetail(401, "bad key sk-or-v1-abcdefghijklmnop"))
+        assertEquals("{\"model\":\"m\",\"messages\":[]}", PilotRules.withoutReasoning("{\"model\":\"m\",\"reasoning_effort\":\"none\",\"messages\":[]}"))
+        assertEquals("{\"model\":\"m\"}", PilotRules.withoutReasoning("{\"reasoning_effort\":\"none\",\"model\":\"m\"}"))
+        assertNull(PilotRules.withoutReasoning("{\"model\":\"m\"}"))
+        assertTrue(PilotRules.retryWithoutReasoning(400, "{\"reasoning_effort\":\"none\"}"))
+        assertFalse(PilotRules.retryWithoutReasoning(401, "{\"reasoning_effort\":\"none\"}"))
+    }
+
+    @Test fun dashReportMarkerAndRedaction() {
+        assertEquals("ULTRON_DASH_RESULT id=req-1 status=done", DashReport.marker("req-1", "done"))
+        assertEquals("req1", DashReport.cleanId("req 1/2"))
+        assertFalse("4242" in DashReport.detail("card 4242 4242 4242 4242"))
+        assertFalse("123456" in DashReport.detail("your code is 123456"))
     }
 }

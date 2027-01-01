@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: async (c: string, a: Record<string, unknown>) => (native.calls.push([c, a]), native.reply(c, a)),
 }));
 
-import { answer, copyPcKeys, forgetPaidPcKeys, gemmaArgs, keyOwner, pcKeys, routes, sseText, tryKey, warmGemma, why, type Route } from './brain';
+import { answer, copyPcKeys, forgetPaidPcKeys, gemmaArgs, keyOwner, pcKeys, providerError, retryBody, routes, sseText, tryKey, warmGemma, why, type Route } from './brain';
 import { loadLink } from './phone';
 
 const NV = `nvapi-${'a'.repeat(40)}`;
@@ -147,7 +147,8 @@ it('Gemma gets the rules, the last lines of the talk, and the picture', () => {
 it('Google is asked directly, with a thinking level it accepts', () => {
   const [r] = routes({ ...link, google: GO }, {}, ask, 'data:image/jpeg;base64,x', false, { max_tokens: 300 });
   expect(r).toMatchObject({ name: 'Google', key: GO, body: { reasoning_effort: 'low', max_tokens: 2000 } });
-  expect(why('Google', new Error('400'))).toMatch(/didn’t accept the key/);
+  expect(why('Google', new Error('400: API key not valid'))).toMatch(/didn’t accept the key/);
+  expect(why('Google', new Error('400: model x: bad field'))).toMatch(/refused the request \(400: model x: bad field\)/);
 });
 
 it('a paid AI never answers unless you switched that one on', () => {
@@ -197,4 +198,28 @@ it('says what to do when it fails', async () => {
   expect(await tryKey(link, 'nvidia', NV)).toMatch(/didn’t accept/);
   native.reply = (c) => { if (c.endsWith('|cloud')) throw '429'; }; // busy, but the key is right
   expect(await tryKey(link, 'nvidia', NV)).toBe('');
+});
+
+it('keeps provider error detail, without keys', () => {
+  expect(providerError(400, JSON.stringify({ error: { message: 'reasoning_effort is not supported' } }), 'm1'))
+    .toBe('400: model m1: reasoning_effort is not supported');
+  expect(providerError(401, 'bad key sk-or-v1-abcdefghijklmnop')).not.toContain('sk-or');
+  expect(why('OpenRouter', new Error('400: model m1: reasoning_effort is not supported'))).toContain('reasoning_effort');
+});
+
+it('retries a 400 without reasoning_effort, once, before any answer', async () => {
+  expect(retryBody({ model: 'm', reasoning_effort: 'none' }, '400: nope')).toEqual({ model: 'm' });
+  expect(retryBody({ model: 'm' }, '400: nope')).toBeNull();
+  expect(retryBody({ model: 'm', reasoning_effort: 'none' }, '401: nope')).toBeNull();
+  const bodies: string[] = [];
+  vi.stubGlobal('fetch', async (_u: string, init: { body: string }) => {
+    bodies.push(init.body);
+    if (bodies.length === 1)
+      return new Response(JSON.stringify({ error: { message: 'reasoning_effort unsupported' } }), { status: 400 });
+    return new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(sse('OK') + '\n\n')); c.close(); } }));
+  });
+  expect(await all(routes(link, { openrouter: OR }, ask, null, false)[0])).toBe('OK');
+  expect(bodies).toHaveLength(2);
+  expect(JSON.parse(bodies[0]).reasoning_effort).toBe('none');
+  expect(JSON.parse(bodies[1]).reasoning_effort).toBeUndefined();
 });
