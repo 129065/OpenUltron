@@ -47,10 +47,12 @@
             </intent-filter>
             <!-- Another app on this phone can hand Ultron a command:
                  ultron://command?text=open%20Clock (DeepLink.kt).
-                 No BROWSABLE category: a web page can't send one. -->
+                 BROWSABLE is required for Android link resolvers to
+                 hand the link to Ultron at all. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="ultron" android:host="command" />
             </intent-filter>
         </activity>
