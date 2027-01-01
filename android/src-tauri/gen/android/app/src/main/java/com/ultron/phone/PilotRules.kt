@@ -72,6 +72,8 @@ click #N                     only for a control that has a number and no name; s
 type #N "text"               replace the text in field N
 press back | home | enter | notifications
 scroll down | scroll up      add #N to scroll inside control N; "swipe up" (next video) is scroll down, "swipe down" (video before) is scroll up
+longpress "Name"             press and hold a control or home-screen icon (longpress #N also works)
+drag "A" onto "B"           drag A onto B, e.g. one home-screen icon onto another to make a folder (drag #N onto #M also works)
 wait MS                      at most 3000
 done "summary"               the request is finished, or can't be done: one short sentence
 
@@ -79,7 +81,7 @@ Rules: first check the screen: if it already shows what was asked (the app is op
 Only use numbers from the list. After a command that changes the screen, stop: you then get
 the new screen with new numbers. Several taps on buttons that stay (a calculator, a keypad): write them all at once, in order: click "7", click "plus", click "2".
 If what you want isn't in the list, scroll to it first.
-"Done so far" says what really happened: a step counts only if it says "ok" or "tapped". Anything else did NOT happen:
+"Done so far" says what really happened: a step counts only if it says "ok", "tapped", "long-pressed" or "dragged". Anything else did NOT happen:
 do it another way, and never report it as done.
 A request can have several parts: do them in the order given, and say done only after the last one.
 Never repeat a step that worked. Say done only when the screen shows
@@ -93,9 +95,9 @@ Example. Request: search for cats. Screen: #4 field "Search". Your reply:
 type #4 "cats"
 press enter"""
 
-    data class Step(val cmd: String, val id: Int? = null, val text: String = "")
+    data class Step(val cmd: String, val id: Int? = null, val text: String = "", val id2: Int? = null, val text2: String = "")
 
-    private val LINE = Regex("""^(open|click|type|press|scroll|swipe|wait|done)\b\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val LINE = Regex("""^(open|click|longpress|long-press|drag|type|press|scroll|swipe|wait|done)\b\s*(.*)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val OPEN_TYPE = Regex("""^\s*type\b[^"]*"(?:[^"\\]|\\.)*$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val QUOTED = Regex(""""((?:[^"\\]|\\.)*)"""")
     private val NUM = Regex("""#(\d{1,4})""")
@@ -149,13 +151,25 @@ press enter"""
     /** One command, or null for anything else (ignored). */
     fun parse(line: String): Step? {
         val m = LINE.find(line.trim().trim('`').trim()) ?: return null
-        val cmd = m.groupValues[1].lowercase()
+        val cmd = m.groupValues[1].lowercase().replace("-", "")
         val rest = m.groupValues[2].trim()
         val q = QUOTED.find(rest)
         val text = q?.groupValues?.get(1)?.replace("\\\"", "\"") ?: ""
         val id = NUM.find(if (q == null) rest else rest.substring(0, q.range.first))?.groupValues?.get(1)?.toInt()
         return when (cmd) {
-            "click" -> if (id != null || text.isNotBlank()) Step(cmd, id, text) else null
+            "click", "longpress" -> if (id != null || text.isNotBlank()) Step(cmd, id, text) else null
+            "drag" -> {
+                val sides = Regex("""\bonto\b""", RegexOption.IGNORE_CASE).split(rest, limit = 2)
+                if (sides.size != 2) null else {
+                    fun side(s: String): Pair<Int?, String> {
+                        val q = QUOTED.find(s)
+                        val n = NUM.find(if (q == null) s else s.substring(0, q.range.first))?.groupValues?.get(1)?.toInt()
+                        return n to (q?.groupValues?.get(1)?.replace("\\\"", "\"") ?: "")
+                    }
+                    val (aId, aText) = side(sides[0]); val (bId, bText) = side(sides[1])
+                    if ((aId != null || aText.isNotBlank()) && (bId != null || bText.isNotBlank())) Step(cmd, aId, aText, bId, bText) else null
+                }
+            }
             "type" -> if (id != null && q != null) Step(cmd, id, text) else null
             "press" -> rest.trim('"').lowercase().takeIf { it in KEYS }?.let { Step(cmd, null, it) }
             "scroll" -> Step(cmd, id, if (Regex("""\bup\b""").containsMatchIn(rest.lowercase())) "up" else "down")
@@ -187,6 +201,10 @@ press enter"""
     fun risky(label: String, codeName: String, drafted: Boolean = false): Boolean =
         (label.isBlank() && codeName.isBlank()) || RISKY.containsMatchIn(label.replace(THEIR_POST, "")) || RISKY.containsMatchIn(words(codeName)) || TRIAL.containsMatchIn(label) ||
             (drafted && Regex("""\bcomment\b""", RegexOption.IGNORE_CASE).containsMatchIn("$label ${words(codeName)}"))
+
+    /** Dropping something on Uninstall/Remove/Delete: always ask first. */
+    fun riskyDrop(label: String): Boolean =
+        Regex("""\b(uninstall|remove|delete|erase)\b""", RegexOption.IGNORE_CASE).containsMatchIn(label)
 
     /** Enter sends in a chat, but only searches in a search box. */
     fun enterIsSafe(label: String, codeName: String): Boolean =

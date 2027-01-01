@@ -252,9 +252,11 @@ class PilotService : AccessibilityService() {
     private fun bringSessionFront(s: DashSession): Boolean {
         if (rootInActiveWindow?.packageName?.toString() == s.pkg) return true
         if (PilotRules.blocked(s.pkg, s.app)) return false
-        val intent = packageManager.getLaunchIntentForPackage(s.pkg) ?: return false
+        val intent = packageManager.getLaunchIntentForPackage(s.pkg)
         try {
-            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+            // The home launcher has no launch intent: the Home button brings it front.
+            if (intent == null) { if (!performGlobalAction(GLOBAL_ACTION_HOME)) return false }
+            else startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
         } catch (_: Exception) { return false }
         val t = SystemClock.uptimeMillis()
         while (SystemClock.uptimeMillis() - t < 3000) {
@@ -267,7 +269,7 @@ class PilotService : AccessibilityService() {
         return rootInActiveWindow?.packageName?.toString() == s.pkg
     }
 
-    /** One Dash step inside the session: open/click/type/scroll/press/wait/done, then the new screen. */
+    /** One Dash step inside the session: open/click/longpress/drag/type/scroll/press/wait/done, then the new screen. */
     fun sessionStep(text: String): PilotResult {
         val s = session ?: return PilotResult("No Dash session is running. Start one first.", lastPkg, lastScreen, "error")
         sessionProblem(s)?.let { endSession(it.first, it.second); return PilotResult(it.second, s.pkg, lastScreen, it.first) }
@@ -275,7 +277,7 @@ class PilotService : AccessibilityService() {
         val now = SystemClock.elapsedRealtime()
         if (now - s.lastStepAt < 700) return PilotResult("Too fast: one step at a time.", s.pkg, lastScreen, "error")
         s.lastStepAt = now
-        val step = PilotRules.parse(text.trim()) ?: return PilotResult("I don't understand that step. Use: open \"App\", click \"Name\", type #N \"text\", scroll down, press back, wait 1000, done \"summary\".", s.pkg, lastScreen, "error")
+        val step = PilotRules.parse(text.trim()) ?: return PilotResult("I don't understand that step. Use: open \"App\", click \"Name\", longpress \"Name\", drag \"A\" onto \"B\", type #N \"text\", scroll down, press back, wait 1000, done \"summary\".", s.pkg, lastScreen, "error")
         if (step.cmd == "done") {
             val log = s.log.takeLast(8).joinToString("; ")
             endSession("done", step.text, report = false)
@@ -297,7 +299,7 @@ class PilotService : AccessibilityService() {
         // Every Dash deep link brings Ultron itself to the front, so a click/type/
         // scroll/press step would act on Ultron's screen, not the session app's.
         // Bring the session app back first and wait for its window to settle.
-        if (step.cmd in setOf("click", "type", "scroll", "press") && !bringSessionFront(s)) {
+        if (step.cmd in setOf("click", "longpress", "drag", "type", "scroll", "press") && !bringSessionFront(s)) {
             s.actions++
             s.failures++
             val why = "${s.app} didn't come back to the front, so the step didn't run."
@@ -960,9 +962,13 @@ class PilotService : AccessibilityService() {
 
     // --------------------------------------------------------------- acting
     private fun act(s: PilotRules.Step, screen: Screen): String {
-        val item = if (s.cmd == "click") {
-            val (at, problem) = PilotRules.pick(screen.items.map { PilotRules.redact(it.label.ifEmpty { codeName(it.node) }) }, s.id, s.text)
-            screen.items[at ?: return problem]
+        fun picked(id: Int?, text: String): Pair<Item?, String> {
+            val (at, problem) = PilotRules.pick(screen.items.map { PilotRules.redact(it.label.ifEmpty { codeName(it.node) }) }, id, text)
+            return (at?.let { screen.items[it] }) to problem
+        }
+        val item = if (s.cmd in setOf("click", "longpress", "drag")) {
+            val (found, problem) = picked(s.id, s.text)
+            found ?: return problem
         } else s.id?.let { screen.items.getOrNull(it - 1) ?: return "there is no #$it" }
         if (item != null && (!item.node.refresh() || !item.node.isVisibleToUser)) return "#${s.id} is gone, look again"
         if (item != null) guard(item.pkg)
@@ -974,6 +980,26 @@ class PilotService : AccessibilityService() {
                 val label = own(n).ifEmpty { inside(n) }
                 val already = if (n.isSelected) OPEN_ALREADY else ""
                 if (click(item, screen)) "tapped \"${PilotRules.redact(label)}\"$already" else "the tap didn't work"
+            }
+            "longpress" -> {
+                val n = item!!.node
+                if (n.isPassword) return "that is a password box: only the user may touch it"
+                val label = own(n).ifEmpty { inside(n) }
+                if (!n.isEditable && PilotRules.risky(label, codeName(n)) &&
+                    !yes("Long-press \"${label.ifEmpty { "a button with no name" }}\" in ${appName(item.pkg)}?")) throw Stopped("Okay, I didn't do it.")
+                if (hold(n)) "long-pressed \"${PilotRules.redact(label)}\"" else "the long-press didn't work"
+            }
+            "drag" -> {
+                val (target, problem) = picked(s.id2, s.text2)
+                if (target == null) return problem
+                guard(target.pkg)
+                val from = item!!; val to = target
+                if (from.node.isPassword || to.node.isPassword) return "that is a password box: only the user may touch it"
+                val fromLabel = own(from.node).ifEmpty { inside(from.node) }
+                val toLabel = own(to.node).ifEmpty { inside(to.node) }
+                if ((PilotRules.riskyDrop(toLabel) || PilotRules.risky(toLabel, codeName(to.node))) &&
+                    !yes("Drag \"${fromLabel.ifEmpty { "this" }}\" onto \"${toLabel.ifEmpty { "that" }}\" in ${appName(to.pkg)}?")) throw Stopped("Okay, I didn't do it.")
+                if (drag(from.node, to.node)) "dragged \"${PilotRules.redact(fromLabel)}\" onto \"${PilotRules.redact(toLabel)}\"" else "the drag didn't work"
             }
             "type" -> {
                 if (!item!!.node.isEditable) return "#${s.id} is not a field"
@@ -1057,6 +1083,44 @@ class PilotService : AccessibilityService() {
         return gesture(Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()) }, 60)
     }
 
+    /** Press and hold the middle of [n] for about 650 ms. */
+    private fun hold(n: AccessibilityNodeInfo): Boolean {
+        val r = Rect(); n.getBoundsInScreen(r)
+        if (r.isEmpty) return false
+        return gesture(Path().apply { moveTo(r.exactCenterX(), r.exactCenterY()); lineTo(r.exactCenterX() + 1f, r.exactCenterY() + 1f) }, 650)
+    }
+
+    /**
+     * Drag [from] onto [to]: hold ~650 ms so the launcher picks the icon up,
+     * move in segments to the target, hold briefly, release. Continued strokes
+     * (API 26+) keep the finger down between phases; older phones get one slow path.
+     */
+    private fun drag(from: AccessibilityNodeInfo, to: AccessibilityNodeInfo): Boolean {
+        val a = Rect(); from.getBoundsInScreen(a)
+        val b = Rect(); to.getBoundsInScreen(b)
+        if (a.isEmpty || b.isEmpty) return false
+        val (x1, y1, x2, y2) = listOf(a.exactCenterX(), a.exactCenterY(), b.exactCenterX(), b.exactCenterY())
+        if (android.os.Build.VERSION.SDK_INT < 26) {
+            val path = Path().apply {
+                moveTo(x1, y1)
+                repeat(10) { lineTo(x1 + 1f, y1 + 1f); lineTo(x1, y1) } // linger: the pickup hold
+                for (i in 1..10) lineTo(x1 + (x2 - x1) * i / 10f, y1 + (y2 - y1) * i / 10f)
+                repeat(4) { lineTo(x2 + 1f, y2 + 1f); lineTo(x2, y2) }
+            }
+            return gesture(path, 2000)
+        }
+        val holdPath = Path().apply { moveTo(x1, y1); lineTo(x1 + 1f, y1 + 1f) }
+        val movePath = Path().apply {
+            moveTo(x1, y1)
+            for (i in 1..10) lineTo(x1 + (x2 - x1) * i / 10f, y1 + (y2 - y1) * i / 10f)
+        }
+        val dropPath = Path().apply { moveTo(x2, y2); lineTo(x2 + 1f, y2 + 1f) }
+        val first = GestureDescription.StrokeDescription(holdPath, 0, 650, true)
+        val second = first.continueStroke(movePath, 650, 700, true)
+        val third = second.continueStroke(dropPath, 1350, 350, false)
+        return gesture(GestureDescription.Builder().addStroke(first).addStroke(second).addStroke(third).build(), 2200)
+    }
+
     /** A finger up the middle of [r] (content moves down, "scroll down"), or down it for [up]. */
     private fun swipe(r: Rect, up: Boolean): Boolean {
         val (from, to) = if (up) 0.3f to 0.7f else 0.7f to 0.3f
@@ -1064,17 +1128,27 @@ class PilotService : AccessibilityService() {
         return gesture(Path().apply { moveTo(r.exactCenterX(), r.top + r.height() * from); lineTo(r.exactCenterX(), r.top + r.height() * to) }, 700)
     }
 
-    private fun gesture(path: Path, ms: Long): Boolean {
+    private fun gesture(path: Path, ms: Long): Boolean =
+        gesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, ms)).build(), ms + 2000)
+
+    private fun gesture(g: GestureDescription, waitMs: Long): Boolean {
         val done = SynchronousQueue<Boolean>()
         myFinger = SystemClock.uptimeMillis()
-        val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, ms)).build()
         return dispatchGesture(g, object : GestureResultCallback() {
             override fun onCompleted(d: GestureDescription?) { done.offer(true, 1, TimeUnit.SECONDS) }
             override fun onCancelled(d: GestureDescription?) { done.offer(false, 1, TimeUnit.SECONDS) }
-        }, null) && done.poll(2, TimeUnit.SECONDS) == true
+        }, null) && done.poll(waitMs, TimeUnit.MILLISECONDS) == true
     }
 
-    private fun apps() = packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0).map { it.loadLabel(packageManager).toString() to it.activityInfo.packageName }
+    private fun apps(): List<Pair<String, String>> {
+        val list = packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .map { it.loadLabel(packageManager).toString() to it.activityInfo.packageName }.toMutableList()
+        // The home launcher itself (One UI Home) has no launcher icon, but a Dash
+        // session must be able to run on it to organize home-screen folders.
+        val home = packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+        if (home != null && list.none { it.second == home }) list.add(appName(home) to home)
+        return list
+    }
 
     private fun open(name: String, front: String): String {
         val site = Regex("""^(https?://)?([\w-]+(\.[\w-]+)+(/\S*)?)$""").find(name.trim())
@@ -1085,7 +1159,10 @@ class PilotService : AccessibilityService() {
                 ?: return "$NO_APP \"$name\" on this phone"
             if (PilotRules.blocked(pkg, label)) throw Stopped("I stay out of money, password and permission apps. Please open $label yourself.")
             if (pkg == front) return "$label is already open and in front: go on from this screen, don't open it again"
-            packageManager.getLaunchIntentForPackage(pkg) ?: return "$label can't be opened"
+            packageManager.getLaunchIntentForPackage(pkg) ?: run {
+                if (performGlobalAction(GLOBAL_ACTION_HOME)) return "ok"
+                return "$label can't be opened"
+            }
         }
         val before = SystemClock.uptimeMillis()
         try { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) { return "it didn't open" }

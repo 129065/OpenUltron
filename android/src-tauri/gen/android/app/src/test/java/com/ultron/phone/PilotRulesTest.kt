@@ -16,7 +16,12 @@ class PilotRulesTest {
         assertEquals(Step("scroll", null, "down"), PilotRules.parse("swipe up"))
         assertEquals(Step("scroll", 2, "up"), PilotRules.parse("swipe down #2"))
         assertEquals(Step("wait", null, "3000"), PilotRules.parse("wait 90000"))
-        for (junk in listOf("I will click #3", "click", "press power", "type \"x\"", "")) assertNull(junk, PilotRules.parse(junk))
+        assertEquals(Step("longpress", null, "Uber Driver"), PilotRules.parse("longpress \"Uber Driver\""))
+        assertEquals(Step("longpress", 7), PilotRules.parse("long-press #7"))
+        assertEquals(Step("drag", null, "Uber Driver", null, "Lyft Driver"), PilotRules.parse("drag \"Uber Driver\" onto \"Lyft Driver\""))
+        assertEquals(Step("drag", 3, "", 5, ""), PilotRules.parse("drag #3 onto #5"))
+        assertEquals(Step("drag", 3, "Uber Driver", 5, "Lyft Driver"), PilotRules.parse("drag #3 \"Uber Driver\" onto #5 \"Lyft Driver\""))
+        for (junk in listOf("I will click #3", "click", "press power", "type \"x\"", "drag \"A\"", "drag onto \"B\"", "longpress", "")) assertNull(junk, PilotRules.parse(junk))
     }
 
     @Test fun asksBeforeRiskyTaps() {
