@@ -20,12 +20,18 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Node 22
+      - name: Set up Node 24
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+
+      - name: Install npm 11
+        run: |
+          npm install -g "npm@^11.19.0"
+          node -v
+          npm -v
 
       - name: Install Android platform / build-tools / NDK 27
         run: |
