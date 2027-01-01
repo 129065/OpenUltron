@@ -1116,6 +1116,7 @@ class PilotService : AccessibilityService() {
                     c?.let { calls.remove(it); it.disconnect() }
                 }
             }
+            @Suppress("UNREACHABLE_CODE") null // the loop above always returns; Kotlin still types it Unit
         }
         hangUp() // whoever is still thinking about this screen
         check()
