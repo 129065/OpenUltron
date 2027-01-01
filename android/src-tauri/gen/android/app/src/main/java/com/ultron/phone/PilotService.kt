@@ -244,6 +244,29 @@ class PilotService : AccessibilityService() {
         }
     }
 
+    /**
+     * Brings the session app back to the front (a Dash deep link puts Ultron
+     * there) and waits for its window to settle. The existing task is reused,
+     * so the app keeps its place. True once the session app is in front.
+     */
+    private fun bringSessionFront(s: DashSession): Boolean {
+        if (rootInActiveWindow?.packageName?.toString() == s.pkg) return true
+        if (PilotRules.blocked(s.pkg, s.app)) return false
+        val intent = packageManager.getLaunchIntentForPackage(s.pkg) ?: return false
+        try {
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+        } catch (_: Exception) { return false }
+        val t = SystemClock.uptimeMillis()
+        while (SystemClock.uptimeMillis() - t < 3000) {
+            if (rootInActiveWindow?.packageName?.toString() == s.pkg) {
+                try { settle() } catch (_: Stopped) { return false }
+                return rootInActiveWindow?.packageName?.toString() == s.pkg
+            }
+            SystemClock.sleep(100)
+        }
+        return rootInActiveWindow?.packageName?.toString() == s.pkg
+    }
+
     /** One Dash step inside the session: open/click/type/scroll/press/wait/done, then the new screen. */
     fun sessionStep(text: String): PilotResult {
         val s = session ?: return PilotResult("No Dash session is running. Start one first.", lastPkg, lastScreen, "error")
@@ -270,6 +293,22 @@ class PilotService : AccessibilityService() {
             val front = rootInActiveWindow?.packageName?.toString().orEmpty()
             if (front.isNotEmpty() && front != s.pkg && front != packageName && front != "com.android.systemui")
                 return PilotResult("${appName(front)} is in front, not ${s.app}. Open ${s.app} first.", front, lastScreen, "blocked")
+        }
+        // Every Dash deep link brings Ultron itself to the front, so a click/type/
+        // scroll/press step would act on Ultron's screen, not the session app's.
+        // Bring the session app back first and wait for its window to settle.
+        if (step.cmd in setOf("click", "type", "scroll", "press") && !bringSessionFront(s)) {
+            s.actions++
+            s.failures++
+            val why = "${s.app} didn't come back to the front, so the step didn't run."
+            sessionLog(s, "${text.trim().take(80)} -> $why")
+            val sc = try { nowScreen() } catch (_: Stopped) { PilotResult("", s.pkg, "contents not read", "blocked") }
+            if (s.failures >= 5) {
+                endSession("error", "Five steps in a row didn't work, so I stopped the Dash session for ${s.app}.")
+                return PilotResult("$why Five failures in a row, session stopped.", sc.pkg, sc.screen, "error")
+            }
+            if (session === s) sessionBar(s)
+            return PilotResult(why, sc.pkg, sc.screen, "error")
         }
         sessionBar(s)
         val result = try {
