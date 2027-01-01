@@ -55,6 +55,15 @@ class CommandPlugin(private val activity: Activity) : Plugin(activity) {
     private val work = Executors.newSingleThreadExecutor()
     private val audio get() = activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+    /** A command another app handed Ultron as a ultron://command link (DeepLink.kt), once. */
+    @Command
+    fun deeplink(invoke: Invoke) {
+        val c = DeepLink.take()
+        invoke.resolve(JSObject().apply {
+            if (c != null) { put("text", c.text); put("pilot", c.pilot) }
+        })
+    }
+
     @Command
     fun run(invoke: Invoke) {
         val a = invoke.parseArgs(CommandArgs::class.java)

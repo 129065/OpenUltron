@@ -122,6 +122,17 @@ export function parseCommand(said: string, linked = false, now = new Date()): Co
   return null;
 }
 
+/**
+ * A command another app on the phone handed Ultron as a link,
+ * ultron://command?text=… (&mode=pilot for Pilot), waiting to be run as if
+ * typed (DeepLink.kt). Null when no link is waiting. Taking it clears it.
+ */
+export const takeDeepLink = (): Promise<{ text: string; pilot: boolean } | null> =>
+  invoke<{ text?: string; pilot?: boolean }>('plugin:ultroncommand|deeplink').then(
+    (r) => (r.text ? { text: r.text, pilot: !!r.pilot } : null),
+    () => null,
+  );
+
 /** Does it. What Ultron says, or null when the phone can't (no such app): then the AI gets the sentence. */
 export const runCommand = (c: Command): Promise<string | null> =>
   c.action === 'brief' ? brief(c.text ?? '') :

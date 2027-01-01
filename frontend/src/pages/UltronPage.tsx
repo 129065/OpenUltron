@@ -28,7 +28,7 @@ import { PhoneSetup, type SetupStep } from '../components/PhoneSetup';
 import { Tip } from '../components/Tip';
 import { answer, cloudNames, errorText, forgetPcKeys, gemmaState, openKeyPage, pcKeys, routes as phoneRoutes, warmGemma, why } from '../lib/brain';
 import { hydrateVault } from '../lib/vault';
-import { parseCommand, runCommand } from '../lib/commands';
+import { parseCommand, runCommand, takeDeepLink } from '../lib/commands';
 import { dropReply, noticeCommand, replyWaits } from '../lib/notices';
 import { routineCommand } from '../lib/routines';
 import { fly, pilotState, whenPilotReady } from '../lib/pilot';
@@ -1672,6 +1672,37 @@ export function UltronPage() {
     setToolMenu(false);
     ask(t);
   };
+  // A command another app handed Ultron as a ultron://command link (lib/commands.ts):
+  // run it exactly as if typed, so instant commands, chat and Pilot's own
+  // ask-before-sending/buying/deleting prompts all still apply. Checked when
+  // Ultron opens and whenever it comes back to the front, which is when a
+  // link brings it there; never while the first-run setup is up.
+  useEffect(() => {
+    if (!onNativePhone() || setup) return;
+    let live = true;
+    const check = () =>
+      void takeDeepLink().then(async (c) => {
+        if (!live || !c) return;
+        if (c.pilot && !flyingRef.current) {
+          const state = await pilotState();
+          if (!live) return;
+          if (state !== 'ready') return setPilotCard(state); // Pilot is off: its card says how to allow it
+          flyingRef.current = true;
+          setFlying(true);
+        }
+        ask(c.text);
+      });
+    check();
+    const back = () => document.visibilityState === 'visible' && check();
+    document.addEventListener('visibilitychange', back);
+    window.addEventListener('focus', back);
+    return () => {
+      live = false;
+      document.removeEventListener('visibilitychange', back);
+      window.removeEventListener('focus', back);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setup]);
   const savePhoneLink = (l: PhoneLink) => {
     setPhoneLink(l);
     saveLink(l);

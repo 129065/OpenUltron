@@ -45,6 +45,14 @@
                 <!-- AndroidTV support -->
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <!-- Another app on this phone can hand Ultron a command:
+                 ultron://command?text=open%20Clock (DeepLink.kt).
+                 No BROWSABLE category: a web page can't send one. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="ultron" android:host="command" />
+            </intent-filter>
         </activity>
 
         <!-- Pilot: off until you switch it on in Android's Accessibility settings. Only Android can start it. -->
