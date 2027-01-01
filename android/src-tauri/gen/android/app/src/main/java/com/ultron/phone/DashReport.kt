@@ -21,7 +21,7 @@ import android.os.Build
  * whatever the frontend sent. Typed/voice requests never report.
  */
 object DashReport {
-    private const val CHANNEL = "dash-results"
+    private const val CHANNEL = "dash-results-v2"
     private val STATUSES = setOf("received", "running", "done", "error", "blocked", "needs_user")
     @Volatile private var askedPermission = false
 
@@ -57,11 +57,12 @@ object DashReport {
             return false to false
         }
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false to true
+        if (Build.VERSION.SDK_INT >= 26) manager.deleteNotificationChannel("dash-results")
         if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(CHANNEL) == null) {
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL, "Results for Dash", NotificationManager.IMPORTANCE_LOW).apply {
+                NotificationChannel(CHANNEL, "Results for Dash", NotificationManager.IMPORTANCE_DEFAULT).apply {
                     description = "How commands Dash sent Ultron turned out"
-                    setShowBadge(false)
+                    setShowBadge(true)
                 },
             )
         }
@@ -82,8 +83,9 @@ object DashReport {
             .setContentIntent(open)
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
+            .setPriority(Notification.PRIORITY_DEFAULT)
             .setOngoing(status == "received" || status == "running")
-            .setCategory(Notification.CATEGORY_STATUS)
+            .setCategory(Notification.CATEGORY_MESSAGE)
             .build()
         return try {
             manager.notify("dash:$clean", 4100, note)
